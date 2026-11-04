@@ -52,6 +52,31 @@ mi-proyecto-node
 
 ## Contribuciones
 
+### Kommo devuelve `401` / `Kommo: Authorization` al crear el salesbot
+
+La ruta web `/ajax/v2/salesbot` rechazó la sesión. El token OAuth y las cookies
+web son mecanismos distintos: renovar solamente el token no corrige unas cookies
+rechazadas. El servicio conserva ahora todas las cookies aplicables al endpoint,
+el User-Agent del navegador y la expiración de las cookies de autenticación,
+limitada a un máximo de 48 horas.
+
+Al iniciar se añaden, si faltan, tres columnas nullable a `kommo_sessions`:
+`cookie_header`, `user_agent` y `expires_at`. Es una migración aditiva, sin borrar
+filas ni usar `sync({ alter: true })`; el usuario de MySQL necesita permiso para
+añadir columnas. Todas las operaciones de sesión esperan a que termine. Las
+filas anteriores sin sesión completa se renuevan automáticamente en el primer uso.
+
+Un rechazo de autenticación invalida solo la sesión que se utilizó y permite una
+única renovación/recreación. Si falla otra vez, el envío se detiene y no se lanza
+el bot posterior. Una respuesta HTML genérica 500 o un corte de conexión durante
+la creación no se reintenta como si fuera un login expirado: la creación podría
+haberse procesado. No se hacen reenvíos automáticos de mensajes afectados.
+
+Si el login permanece en autorización, el servicio no guarda sus cookies. Revisa
+credenciales, MFA, restricciones de acceso o permisos del usuario en Kommo.
+La validación local usa sesiones y respuestas sintéticas; hay que verificar el
+login de producción para confirmar la causa de un rechazo que persista.
+
 ### Chrome: `Resource temporarily unavailable (11)` / `EAGAIN`
 
 Este error ocurre al crear un proceso o hilo del navegador, antes del login de

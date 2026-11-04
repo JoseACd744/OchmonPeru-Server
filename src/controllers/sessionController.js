@@ -12,12 +12,13 @@ class SessionController {
     }
 
     try {
-      const { sessionId, csrfToken, cookieHeader } = await refreshKommoSession(process.env.SUBDOMINIO);
+      const { sessionId, csrfToken, cookieHeader, userAgent } = await refreshKommoSession(process.env.SUBDOMINIO);
       res.status(200).json({
         success: true,
         sessionId,
         csrfToken,
         cookieHeader,
+        userAgent,
         obtainedAt: new Date().toISOString(),
       });
     } catch (error) {

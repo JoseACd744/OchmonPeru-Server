@@ -5,20 +5,27 @@ const path = require('path');
 const vm = require('vm');
 const { createRequire } = require('module');
 
-function loadSessionService({ newPageFails = false } = {}) {
+function loadSessionService({ newPageFails = false, loginFails = false, legacy = false } = {}) {
   const servicePath = path.resolve(__dirname, '../src/services/kommoSessionService.js');
   const localRequire = createRequire(servicePath);
   const counts = { launches: 0, closes: 0, writes: 0, active: 0, maxActive: 0 };
+  let saved = legacy ? { session_id: 'old', csrf_token: 'old', obtained_at: new Date() } : null;
   const browser = {
     async newPage() {
       if (newPageFails) throw new Error('newPage falló');
-      return { async goto() {}, async waitForSelector() {}, async type() {}, async waitForNavigation() {}, async click() {},
-        async cookies() { return [{ name: 'session_id', value: 'test' }, { name: 'csrf_token', value: 'test' }]; } };
+      let currentUrl;
+      return { async goto(url) { currentUrl = url; return { ok: () => true }; }, async waitForSelector() {}, async type() {}, async waitForNavigation() {}, async click() {},
+        url: () => currentUrl, async $() { return loginFails ? {} : null; }, async title() { return loginFails ? 'Kommo: Authorization' : 'Kommo'; },
+        async evaluate() { return 'Synthetic Browser'; },
+        async cookies(url) {
+          assert.match(url, /\/ajax\/v2\/salesbot$/);
+          return [{ name: 'session_id', value: 'test' }, { name: 'csrf_token', value: 'test' }, { name: 'additional_auth', value: 'needed' }];
+        } };
     },
     async close() { counts.closes++; counts.active--; },
   };
   const context = { module: { exports: {} }, process: { env: { KOMMO_EMAIL: 'synthetic', KOMMO_PASSWORD: 'synthetic' } },
-    console: { log() {}, warn() {}, error() {} }, require(name) {
+    URL, console: { log() {}, warn() {}, error() {} }, require(name) {
       if (name === 'dotenv') return { config() {} };
       if (name === 'puppeteer') return { async launch() {
         counts.launches++;
@@ -26,7 +33,10 @@ function loadSessionService({ newPageFails = false } = {}) {
         counts.maxActive = Math.max(counts.maxActive, counts.active);
         return browser;
       } };
-      if (name === '../models/KommoSession') return { async upsert() { counts.writes++; } };
+      if (name === '../models/KommoSession') return {
+        async upsert(record) { counts.writes++; saved = record; }, async findOne() { return saved; },
+        async update(values, { where }) { if (saved?.session_id === where.session_id && saved?.csrf_token === where.csrf_token) Object.assign(saved, values); },
+      };
       return localRequire(name);
     } };
   vm.runInNewContext(fs.readFileSync(servicePath, 'utf8'), context, { filename: servicePath });
@@ -48,6 +58,36 @@ test('dominios distintos no mantienen navegadores abiertos al mismo tiempo', asy
   assert.equal(counts.launches, 3);
   assert.equal(counts.closes, 3);
   assert.equal(counts.maxActive, 1);
+});
+
+test('persiste todas las cookies y el user-agent sin perderlos al leer de DB', async () => {
+  const { service } = loadSessionService();
+  const fresh = await service.refreshKommoSession('test');
+  const cached = await service.getKommoSessionFromDB('test');
+  assert.equal(cached.cookieHeader, fresh.cookieHeader);
+  assert.match(cached.cookieHeader, /additional_auth=needed/);
+  assert.equal(cached.userAgent, 'Synthetic Browser');
+});
+
+test('no guarda cookies si el login sigue mostrando autorización', async () => {
+  const { service, counts } = loadSessionService({ loginFails: true });
+  await assert.rejects(service.refreshKommoSession('test'), { code: 'KOMMO_SESSION_LOGIN_FAILED' });
+  assert.equal(counts.writes, 0);
+  assert.equal(counts.closes, 1);
+});
+
+test('sesiones antiguas incompletas fuerzan renovación en vez de reconstruir dos cookies', async () => {
+  const { service } = loadSessionService({ legacy: true });
+  await assert.rejects(service.getKommoSessionFromDB('test'), /incompleta/);
+});
+
+test('invalidación condicional no elimina otra sesión y una rechazada no se reutiliza', async () => {
+  const { service } = loadSessionService();
+  await service.refreshKommoSession('test');
+  await service.invalidateKommoSession('test', 'old', 'old');
+  assert.equal((await service.getKommoSessionFromDB('test')).sessionId, 'test');
+  await service.invalidateKommoSession('test', 'test', 'test');
+  await assert.rejects(service.getKommoSessionFromDB('test'), /invalidada/);
 });
 
 test('un error de página cierra Chrome y libera la renovación pendiente', async () => {

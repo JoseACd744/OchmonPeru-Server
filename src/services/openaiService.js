@@ -3,7 +3,7 @@ const OpenAI = require('openai');
 const fetch = require('node-fetch');
 const https = require('https');
 const { authenticate, readTokenFromDB } = require('./refreshTokenKommo');
-const { getKommoSessionFromDB, refreshKommoSession } = require('./kommoSessionService');
+const { getKommoSessionFromDB, refreshKommoSession, invalidateKommoSession } = require('./kommoSessionService');
 const systemPrompt = require('../config/systemPrompt');
 const tools = require('../config/toolDefinitions');
 const { CatalogGuard, mentionsUnsupportedProduct, HANDOFF_MESSAGE } = require('../utils/catalogGuard');
@@ -794,12 +794,13 @@ class OpenAIService {
     let botId = null;
     let usedSessionRetry = false;
     let messageDispatched = false;
+    let session;
     const MAX_CREATE_BOT_ATTEMPTS = 2;
 
     try {
       // Paso 0: Obtener cookies de sesión (cache o refresh)
-      const { sessionId, csrfToken, cookieHeader } = await this.getKommoSessionCookies(subdominio);
-      headersAjax = this.buildKommoAjaxHeaders(baseUrl, token, sessionId, csrfToken, cookieHeader);
+      session = await this.getKommoSessionCookies(subdominio);
+      headersAjax = this.buildKommoAjaxHeaders(baseUrl, token, session.sessionId, session.csrfToken, session.cookieHeader, session.userAgent);
 
       // Paso 1: Crear chat template con el mensaje
       templateId = await this.createChatTemplate(baseUrl, headersApi, messageContent);
@@ -810,6 +811,9 @@ class OpenAIService {
           botId = await this.createSalesbotWithTemplate(baseUrl, headersAjax, templateId);
           break;
         } catch (error) {
+          if (error.code === 'KOMMO_AJAX_AUTH_HTML' || error.code === 'KOMMO_AJAX_AUTH') {
+            await this.invalidateKommoSessionCookies(subdominio, session);
+          }
           const canRetry = attempt < MAX_CREATE_BOT_ATTEMPTS && this.shouldRetrySalesbotCreation(error);
           if (!canRetry) {
             throw error;
@@ -818,12 +822,14 @@ class OpenAIService {
           usedSessionRetry = true;
           console.info('[KommoSession] Sesión temporalmente inválida en /ajax/v2/salesbot. Renovando sesión y reintentando...');
           const refreshed = await this.getKommoSessionCookies(subdominio, true);
+          session = refreshed;
           headersAjax = this.buildKommoAjaxHeaders(
             baseUrl,
             token,
             refreshed.sessionId,
             refreshed.csrfToken,
-            refreshed.cookieHeader
+            refreshed.cookieHeader,
+            refreshed.userAgent
           );
         }
       }
@@ -895,7 +901,11 @@ class OpenAIService {
     }
   }
 
-  buildKommoAjaxHeaders(baseUrl, token, sessionId, csrfToken, cookieHeader) {
+  async invalidateKommoSessionCookies(subdominio, session) {
+    return invalidateKommoSession(subdominio, session.sessionId, session.csrfToken);
+  }
+
+  buildKommoAjaxHeaders(baseUrl, token, sessionId, csrfToken, cookieHeader, userAgent) {
     return {
       'Accept': 'application/json',
       'Content-Type': 'application/json',
@@ -905,13 +915,14 @@ class OpenAIService {
       'Referer': `${baseUrl}/`,
       'X-CSRF-TOKEN': csrfToken,
       'X-Requested-With': 'XMLHttpRequest',
+      ...(userAgent ? { 'User-Agent': userAgent } : {}),
     };
   }
 
   shouldRetrySalesbotCreation(error) {
     return Boolean(
       error && (
-        error.code === 'KOMMO_AJAX_NON_JSON' ||
+        error.code === 'KOMMO_AJAX_AUTH' ||
         error.code === 'KOMMO_AJAX_AUTH_HTML' ||
         error.message?.includes('Error creando salesbot: 401') ||
         error.message?.includes('Error creando salesbot: 403')
@@ -962,6 +973,7 @@ class OpenAIService {
 
     const res = await fetchWithRetry(`${baseUrl}/ajax/v2/salesbot`, {
       method: 'POST',
+      redirect: 'manual',
       headers: headersAjax,
       body: JSON.stringify({
         salesbot: [{
@@ -976,9 +988,18 @@ class OpenAIService {
           text: botText,
         }],
       }),
-    });
+    }, 0); // No repetir una creación ante un corte de red: podría haberse creado.
 
     const raw = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+    const location = res.headers.get('location') || '';
+    const authHtml = /<title[^>]*>\s*Kommo:\s*Authorization|name=["']USER_(?:LOGIN|PASSWORD)["']/i.test(raw);
+    const authRedirect = res.status >= 300 && res.status < 400 && /(?:auth|login)/i.test(location);
+    if ([401, 403].includes(res.status) || authHtml || authRedirect) {
+      const authError = new Error(`Kommo rechazó la sesión web al crear salesbot (HTTP ${res.status}). No se confirmó ningún envío.`);
+      authError.code = /text\/html/i.test(contentType) || authHtml ? 'KOMMO_AJAX_AUTH_HTML' : 'KOMMO_AJAX_AUTH';
+      throw authError;
+    }
     let json = null;
 
     try {
@@ -992,9 +1013,6 @@ class OpenAIService {
         `Vista previa: ${bodyPreview}`
       );
       nonJsonError.code = 'KOMMO_AJAX_NON_JSON';
-      if (/text\/html|<!doctype|<html|login|auth|csrf/i.test(`${contentType} ${bodyPreview}`)) {
-        nonJsonError.code = 'KOMMO_AJAX_AUTH_HTML';
-      }
       throw nonJsonError;
     }
 

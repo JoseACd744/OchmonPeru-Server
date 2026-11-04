@@ -7,11 +7,13 @@ const path = require('path');
 const { createRequire } = require('module');
 const servicePath = path.resolve(__dirname, '../src/services/openaiService.js');
 const localRequire = createRequire(servicePath);
-const sandbox = { module: { exports: {} }, process: { env: {} }, console: { log() {}, warn() {}, error() {} },
+let ajaxFetch = async () => { throw new Error('Petición no simulada'); };
+const sandbox = { module: { exports: {} }, process: { env: {} }, console: { log() {}, warn() {}, error() {}, info() {} },
   setTimeout, require(name) {
     if (name === 'dotenv') return { config() {} };
     if (name === 'openai') return class {};
-    if (name === 'node-fetch' || name.startsWith('./')) return {};
+    if (name === 'node-fetch') return (...args) => ajaxFetch(...args);
+    if (name.startsWith('./')) return {};
     return localRequire(name);
   } };
 vm.runInNewContext(fs.readFileSync(servicePath, 'utf8'), sandbox, { filename: servicePath });
@@ -135,4 +137,78 @@ test('envío exitoso conserva la limpieza y ejecuta el bot posterior una sola ve
   instance.launchFixedSalesbot = () => { events.push('fixed bot'); };
   await instance.launchSalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba');
   assert.deepEqual(events, ['send', 'delete bot', 'delete template', 'fixed bot']);
+});
+
+function ajaxResponse(status, raw, contentType = 'text/html; charset=UTF-8') {
+  return { status, ok: status >= 200 && status < 300, headers: { get: key => key === 'content-type' ? contentType : null }, text: async () => raw };
+}
+
+function authScenario() {
+  const instance = service();
+  const events = { refreshes: 0, invalidations: [], sends: 0, fixed: 0, deleted: [], templates: 0 };
+  instance.getKommoSessionCookies = async (_, force) => {
+    if (force) events.refreshes++;
+    const id = force ? 'new' : 'old';
+    return { sessionId: id, csrfToken: id, cookieHeader: `session_id=${id}; csrf_token=${id}; other=needed`, userAgent: 'Synthetic Browser' };
+  };
+  instance.invalidateKommoSessionCookies = async (_, session) => { events.invalidations.push(session.sessionId); };
+  instance.createChatTemplate = async () => { events.templates++; return 123; };
+  instance.executeSalesbot = async () => { events.sends++; };
+  instance.launchFixedSalesbot = () => { events.fixed++; };
+  instance.deleteSalesbotById = async () => { events.deleted.push('bot'); };
+  instance.deleteChatTemplate = async () => { events.deleted.push('template'); };
+  return { instance, events };
+}
+
+test('401 HTML renueva sesión una vez y crea/ejecuta un único bot con cookies completas', async () => {
+  const { instance, events } = authScenario();
+  let requests = 0;
+  ajaxFetch = async (_, options) => {
+    assert.equal(options.redirect, 'manual');
+    assert.equal(options.headers['User-Agent'], 'Synthetic Browser');
+    assert.match(options.headers.Cookie, /other=needed/);
+    if (++requests === 1) return ajaxResponse(401, '<title>Kommo: Authorization</title>');
+    assert.match(options.headers.Cookie, /session_id=new/);
+    return ajaxResponse(200, '{"_embedded":{"items":[{"id":456}]}}', 'application/json');
+  };
+  await instance.launchSalesbot(1, 'synthetic-token', 'test', 'Mensaje sintético');
+  assert.equal(events.refreshes, 1);
+  assert.deepEqual(events.invalidations, ['old']);
+  assert.equal(events.templates, 1);
+  assert.equal(events.sends, 1);
+  assert.equal(events.fixed, 1);
+  assert.equal(requests, 2);
+});
+
+test('401 repetido invalida ambas sesiones y no ejecuta ni el mensaje ni el bot posterior', async () => {
+  const { instance, events } = authScenario();
+  let requests = 0;
+  ajaxFetch = async () => { requests++; return ajaxResponse(401, '<title>Kommo: Authorization</title>'); };
+  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_AUTH_HTML' });
+  assert.equal(requests, 2);
+  assert.equal(events.refreshes, 1);
+  assert.deepEqual(events.invalidations, ['old', 'new']);
+  assert.equal(events.sends, 0);
+  assert.equal(events.fixed, 0);
+  assert.deepEqual(events.deleted, ['template']);
+});
+
+test('HTML 500 genérico no se confunde con login ni vuelve a crear el bot', async () => {
+  const { instance, events } = authScenario();
+  let requests = 0;
+  ajaxFetch = async () => { requests++; return ajaxResponse(500, '<html>Error interno</html>'); };
+  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_NON_JSON' });
+  assert.equal(requests, 1);
+  assert.equal(events.refreshes, 0);
+  assert.equal(events.sends, 0);
+});
+
+test('corte de red en creación no repite una mutación cuyo resultado es incierto', async () => {
+  const { instance, events } = authScenario();
+  let requests = 0;
+  ajaxFetch = async () => { requests++; const error = new Error('reset'); error.code = 'ECONNRESET'; throw error; };
+  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'ECONNRESET' });
+  assert.equal(requests, 1);
+  assert.equal(events.refreshes, 0);
+  assert.equal(events.sends, 0);
 });
