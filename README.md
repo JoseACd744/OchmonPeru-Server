@@ -112,6 +112,28 @@ Un fallo al iniciar/enviar el salesbot se propaga y no dispara el bot posterior.
 No reproduzcas automáticamente mensajes de clientes afectados: verifica primero
 en Kommo si se ejecutó el envío para evitar duplicados.
 
+### Envío de respuestas: pool de plantillas (igual que Cuentista)
+
+Cada respuesta de la IA reescribe una plantilla fija por API
+(`PATCH /api/v4/chats/templates`) y ejecuta su Salesbot fijo
+(`POST /api/v4/bots/{id}/run`). No usa la sesión web ni Puppeteer, y las
+plantillas aceptan emojis. Los pares viven en la tabla `kommo_template_slots`;
+cada uno queda bloqueado 20 s tras usarse. Si todos están ocupados, el envío
+espera a que uno se libere y nunca reutiliza uno bloqueado.
+
+Las plantillas deben crearse por API (las creadas en la interfaz no se pueden
+editar por API):
+
+```sh
+node scripts/kommoTemplatePool.js create 5 --yes   # crea plantillas y filas del pool
+node scripts/kommoTemplatePool.js set-bot <template_id> <bot_id>
+node scripts/kommoTemplatePool.js list
+```
+
+En Kommo, crea un Salesbot por plantilla con un solo paso "Enviar mensaje" que
+use esa plantilla, y regístralo con `set-bot`. Mientras ninguna plantilla tenga
+bot, se usa el envío anterior con bot temporal (requiere sesión web).
+
 Las contribuciones son bienvenidas. Si deseas contribuir, por favor abre un issue o envía un pull request.
 
 ## Licencia

@@ -5,6 +5,7 @@ const app = require('./app'); // Importa la aplicación Express desde app.js
 const dotenv = require('dotenv'); // Importa dotenv para manejar variables de entorno
 const { verifyToken, refreshToken, initializeTokensFromEnv } = require('./services/refreshTokenKommo'); // Importa las funciones desde refreshTokenKommo.js
 const { initializeKommoSession, refreshKommoSession } = require('./services/kommoSessionService');
+const { countConfiguredSlots } = require('./services/templatePoolService');
 
 dotenv.config(); // Carga las variables de entorno desde el archivo .env
 
@@ -22,15 +23,18 @@ async function bootstrap() {
       console.log('Token OAuth de Kommo válido al iniciar servidor.');
     }
 
-    // 2) Inicializar sesión web de Kommo al arranque.
-    // No es crítico para poder servir tráfico: si Puppeteer falla (p. ej. EAGAIN
-    // transitorio al lanzar Chrome), la sesión se reintentará on-demand en el
-    // primer uso (ver getKommoSessionCookies) en vez de tumbar todo el servidor.
-    try {
-      await initializeKommoSession();
-      console.log('Sesión web de Kommo inicializada al iniciar servidor.');
-    } catch (error) {
-      console.error('No se pudo inicializar la sesión web de Kommo al arrancar, se reintentará on-demand:', error);
+    // 2) La sesión web (Puppeteer) solo hace falta mientras el pool de
+    // plantillas no tenga bots asignados.
+    const poolSlots = await countConfiguredSlots();
+    if (poolSlots > 0) {
+      console.log(`[TemplatePool] ${poolSlots} plantillas con bot configuradas; no se inicia la sesión web de Kommo.`);
+    } else {
+      try {
+        await initializeKommoSession();
+        console.log('Sesión web de Kommo inicializada al iniciar servidor.');
+      } catch (error) {
+        console.error('No se pudo inicializar la sesión web de Kommo al arrancar, se reintentará on-demand:', error);
+      }
     }
 
     // 3) Configurar renovación periódica de token OAuth
@@ -43,7 +47,8 @@ async function bootstrap() {
 
     // 4) Configurar renovación periódica de sesión web
     const sessionRefreshInterval = 40 * 60 * 60 * 1000; // 40 horas en milisegundos
-    setInterval(() => {
+    setInterval(async () => {
+      if (await countConfiguredSlots().catch(() => 0) > 0) return;
       refreshKommoSession(process.env.SUBDOMINIO).catch(error => {
         console.error('Error al refrescar la sesión de Kommo automáticamente:', error);
       });

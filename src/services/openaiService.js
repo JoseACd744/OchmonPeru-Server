@@ -4,6 +4,7 @@ const fetch = require('node-fetch');
 const https = require('https');
 const { authenticate, readTokenFromDB } = require('./refreshTokenKommo');
 const { getKommoSessionFromDB, refreshKommoSession, invalidateKommoSession } = require('./kommoSessionService');
+const templatePool = require('./templatePoolService');
 const systemPrompt = require('../config/systemPrompt');
 const tools = require('../config/toolDefinitions');
 const { CatalogGuard, mentionsUnsupportedProduct, HANDOFF_MESSAGE } = require('../utils/catalogGuard');
@@ -783,7 +784,43 @@ class OpenAIService {
     }
   }
 
+  acquireTemplateSlot() {
+    return templatePool.acquireTemplateSlot();
+  }
+
+  // Igual que Cuentista: reescribe una plantilla fija (creada por API) y ejecuta
+  // su Salesbot fijo. Solo usa la API pública, sin sesión web ni Puppeteer.
   async launchSalesbot(idLead, token, subdominio, messageContent) {
+    const slot = await this.acquireTemplateSlot();
+    if (!slot) {
+      return this.launchTemporarySalesbot(idLead, token, subdominio, messageContent);
+    }
+
+    const baseUrl = `https://${subdominio}.kommo.com`;
+    const headersApi = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + token,
+    };
+    await this.updateChatTemplate(baseUrl, headersApi, slot.templateId, messageContent);
+    // Margen para que Kommo propague el contenido antes de que el bot lo lea.
+    await new Promise(r => setTimeout(r, 2000));
+    await this.executeSalesbot(baseUrl, headersApi, slot.botId, idLead);
+    console.log(`Bot ${slot.botId} (plantilla ${slot.templateId}) ejecutado en lead:`, idLead);
+    // Mantiene el orden previo: el bot posterior corre tras el mensaje.
+    await new Promise(r => setTimeout(r, 2000));
+    this.launchFixedSalesbot(idLead, token, subdominio);
+  }
+
+  async updateChatTemplate(baseUrl, headers, templateId, messageContent) {
+    const res = await fetchWithRetry(`${baseUrl}/api/v4/chats/templates`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify([{ id: templateId, content: messageContent }]),
+    });
+    await this.parseJsonResponse(res, `Error actualizando plantilla ${templateId}`);
+  }
+
+  async launchTemporarySalesbot(idLead, token, subdominio, messageContent) {
     const baseUrl = `https://${subdominio}.kommo.com`;
     const headersApi = {
       'Content-Type': 'application/json',

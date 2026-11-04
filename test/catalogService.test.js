@@ -104,7 +104,7 @@ test('fallo de Chrome se propaga sin crear template ni ejecutar el bot posterior
   let fixedBots = 0;
   instance.createChatTemplate = async () => { templates++; };
   instance.launchFixedSalesbot = () => { fixedBots++; };
-  await assert.rejects(instance.launchSalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba'), { code: error.code });
+  await assert.rejects(instance.launchTemporarySalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba'), { code: error.code });
   assert.equal(templates, 0);
   assert.equal(fixedBots, 0);
 });
@@ -120,7 +120,7 @@ test('fallo de ejecución se propaga, limpia recursos y no ejecuta el bot poster
   instance.deleteChatTemplate = async () => { deleted.push('template'); };
   let fixedBots = 0;
   instance.launchFixedSalesbot = () => { fixedBots++; };
-  await assert.rejects(instance.launchSalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba'), /no ejecutado/);
+  await assert.rejects(instance.launchTemporarySalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba'), /no ejecutado/);
   assert.deepEqual(deleted, ['bot', 'template']);
   assert.equal(fixedBots, 0);
 });
@@ -135,7 +135,7 @@ test('envío exitoso conserva la limpieza y ejecuta el bot posterior una sola ve
   instance.deleteSalesbotById = async () => { events.push('delete bot'); };
   instance.deleteChatTemplate = async () => { events.push('delete template'); };
   instance.launchFixedSalesbot = () => { events.push('fixed bot'); };
-  await instance.launchSalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba');
+  await instance.launchTemporarySalesbot(123, 'synthetic-token', 'test', 'Mensaje de prueba');
   assert.deepEqual(events, ['send', 'delete bot', 'delete template', 'fixed bot']);
 });
 
@@ -171,7 +171,7 @@ test('401 HTML renueva sesión una vez y crea/ejecuta un único bot con cookies 
     assert.match(options.headers.Cookie, /session_id=new/);
     return ajaxResponse(200, '{"_embedded":{"items":[{"id":456}]}}', 'application/json');
   };
-  await instance.launchSalesbot(1, 'synthetic-token', 'test', 'Mensaje sintético');
+  await instance.launchTemporarySalesbot(1, 'synthetic-token', 'test', 'Mensaje sintético');
   assert.equal(events.refreshes, 1);
   assert.deepEqual(events.invalidations, ['old']);
   assert.equal(events.templates, 1);
@@ -184,7 +184,7 @@ test('401 repetido invalida ambas sesiones y no ejecuta ni el mensaje ni el bot 
   const { instance, events } = authScenario();
   let requests = 0;
   ajaxFetch = async () => { requests++; return ajaxResponse(401, '<title>Kommo: Authorization</title>'); };
-  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_AUTH_HTML' });
+  await assert.rejects(instance.launchTemporarySalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_AUTH_HTML' });
   assert.equal(requests, 2);
   assert.equal(events.refreshes, 1);
   assert.deepEqual(events.invalidations, ['old', 'new']);
@@ -197,7 +197,7 @@ test('HTML 500 genérico no se confunde con login ni vuelve a crear el bot', asy
   const { instance, events } = authScenario();
   let requests = 0;
   ajaxFetch = async () => { requests++; return ajaxResponse(500, '<html>Error interno</html>'); };
-  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_NON_JSON' });
+  await assert.rejects(instance.launchTemporarySalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'KOMMO_AJAX_NON_JSON' });
   assert.equal(requests, 1);
   assert.equal(events.refreshes, 0);
   assert.equal(events.sends, 0);
@@ -207,8 +207,47 @@ test('corte de red en creación no repite una mutación cuyo resultado es incier
   const { instance, events } = authScenario();
   let requests = 0;
   ajaxFetch = async () => { requests++; const error = new Error('reset'); error.code = 'ECONNRESET'; throw error; };
-  await assert.rejects(instance.launchSalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'ECONNRESET' });
+  await assert.rejects(instance.launchTemporarySalesbot(1, 'synthetic-token', 'test', 'Prueba'), { code: 'ECONNRESET' });
   assert.equal(requests, 1);
   assert.equal(events.refreshes, 0);
   assert.equal(events.sends, 0);
+});
+
+function poolScenario() {
+  const instance = service();
+  const events = [];
+  instance.acquireTemplateSlot = async () => ({ templateId: 11, botId: 22 });
+  instance.getKommoSessionCookies = async () => { events.push('session'); };
+  instance.launchTemporarySalesbot = async () => { events.push('temporary'); };
+  instance.launchFixedSalesbot = () => { events.push('fixed bot'); };
+  return { instance, events };
+}
+
+test('pool: reescribe la plantilla fija con emojis y ejecuta su bot sin sesión web', async () => {
+  const { instance, events } = poolScenario();
+  ajaxFetch = async (url, options) => {
+    assert.equal(url, 'https://test.kommo.com/api/v4/chats/templates');
+    assert.equal(options.method, 'PATCH');
+    assert.deepEqual(JSON.parse(options.body), [{ id: 11, content: '¿Qué medidas le cotizo? 📝📏' }]);
+    events.push('patch');
+    return ajaxResponse(200, '{"_embedded":{"chat_templates":[{"id":11}]}}', 'application/json');
+  };
+  instance.executeSalesbot = async (_, __, botId, lead) => { events.push(`send ${botId} ${lead}`); };
+  await instance.launchSalesbot(123, 'synthetic-token', 'test', '¿Qué medidas le cotizo? 📝📏');
+  assert.deepEqual(events, ['patch', 'send 22 123', 'fixed bot']);
+});
+
+test('pool: si falla la actualización de la plantilla no se envía nada', async () => {
+  const { instance, events } = poolScenario();
+  ajaxFetch = async () => ajaxResponse(400, '{"title":"Bad Request"}', 'application/json');
+  instance.executeSalesbot = async () => { events.push('send'); };
+  await assert.rejects(instance.launchSalesbot(123, 'synthetic-token', 'test', 'Prueba'), /Error actualizando plantilla 11/);
+  assert.deepEqual(events, []);
+});
+
+test('pool sin bots configurados usa el envío con bot temporal', async () => {
+  const { instance, events } = poolScenario();
+  instance.acquireTemplateSlot = async () => null;
+  await instance.launchSalesbot(123, 'synthetic-token', 'test', 'Prueba');
+  assert.deepEqual(events, ['temporary']);
 });
