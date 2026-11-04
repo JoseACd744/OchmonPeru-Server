@@ -808,7 +808,7 @@ class OpenAIService {
     console.log(`Bot ${slot.botId} (plantilla ${slot.templateId}) ejecutado en lead:`, idLead);
     // Mantiene el orden previo: el bot posterior corre tras el mensaje.
     await new Promise(r => setTimeout(r, 2000));
-    this.launchFixedSalesbot(idLead, token, subdominio);
+    await this.launchFixedSalesbot(idLead, token, subdominio);
   }
 
   async updateChatTemplate(baseUrl, headers, templateId, messageContent) {
@@ -906,24 +906,16 @@ class OpenAIService {
       }
 
       // No avanzar el flujo si no se confirmó la ejecución del bot de respuesta.
-      if (messageDispatched) this.launchFixedSalesbot(idLead, token, subdominio);
+      if (messageDispatched) await this.launchFixedSalesbot(idLead, token, subdominio);
     }
   }
 
+  // Bot "✅ IA RESPONSE": continúa el flujo del lead tras enviar la respuesta.
   launchFixedSalesbot(idLead, token, subdominio) {
-    const botLaunch = JSON.stringify([{ bot_id: 61564, entity_type: 2, entity_id: idLead }]);
-    fetchWithRetry(`https://${subdominio}.kommo.com/api/v2/salesbot/run`, {
-      method: 'POST',
-      headers: {
-        'Accept': 'application/json',
-        'Authorization': 'Bearer ' + token,
-        'Content-Type': 'application/json',
-      },
-      body: botLaunch,
-    })
-      .then(response => this.parseJsonResponse(response, 'Error al ejecutar bot fijo 102014'))
-      .then(data => console.log('Respuesta del bot fijo 102014:', data))
-      .catch(error => console.error('Error al ejecutar el bot fijo 102014:', error));
+    return this.executeSalesbot(`https://${subdominio}.kommo.com`, {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + token,
+    }, 61564, idLead);
   }
 
   async getKommoSessionCookies(subdominio, forceRefresh = false) {

@@ -245,6 +245,18 @@ test('pool: si falla la actualización de la plantilla no se envía nada', async
   assert.deepEqual(events, []);
 });
 
+test('bot IA RESPONSE se ejecuta por /api/v4/bots/61564/run y su error se propaga', async () => {
+  const instance = service();
+  const calls = [];
+  ajaxFetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return ajaxResponse(calls.length === 1 ? 200 : 500, '{}', 'application/json');
+  };
+  await instance.launchFixedSalesbot(123, 'synthetic-token', 'test');
+  assert.deepEqual(calls[0], { url: 'https://test.kommo.com/api/v4/bots/61564/run', body: { entity_id: 123, entity_type: 'leads' } });
+  await assert.rejects(instance.launchFixedSalesbot(123, 'synthetic-token', 'test'), /Error ejecutando bot: 500/);
+});
+
 test('pool sin bots configurados usa el envío con bot temporal', async () => {
   const { instance, events } = poolScenario();
   instance.acquireTemplateSlot = async () => null;
