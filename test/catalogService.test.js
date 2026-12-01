@@ -27,6 +27,27 @@ function service() {
   return instance;
 }
 
+test('Neto sin color devuelve una pregunta segura y conserva el diálogo para confirmar', async () => {
+  const instance = service();
+  const id = await instance.createdConversation();
+  instance.updateConversationContext(id, { messages: [{ role: 'user', content: 'Aluzinc TR4 0.30 mm, 1 de 5 m y 1 de 3.60 m' }], lastResponseId: 'previous' });
+  const search = call('buscar_producto', { tipo: 'cobertura_aluzinc', formato: 'TR4', modelo: 'RECTO', espesor: '0.30 MM', color: 'NATURAL', condicion: 'NETO' });
+  instance.streamOpenAIResponse = async () => ({ currentResponse: { id: 'bad', output: [search] }, toolCallItems: [search] });
+  const text = await instance.createResponse('Neto', id, 'lead_test');
+  assert.match(text, /Qué color/);
+  assert.doesNotMatch(text, /S\//);
+  assert.equal(instance.actions.length, 0);
+  assert.equal(instance.getConversationContext(id).lastResponseId, null);
+  assert.equal(instance.getConversationContext(id).verifiedQuote, false);
+  assert.equal(instance.getConversationContext(id).messages.at(-1).content, text);
+  instance.streamOpenAIResponse = async request => {
+    assert.equal(request.input[0].role, 'system');
+    assert.ok(request.input.some(message => message.content === 'Neto'));
+    return { currentResponse: message('Gracias por confirmar Azul.'), toolCallItems: [] };
+  };
+  assert.match(await instance.createResponse('Azul', id, 'lead_test'), /Azul/);
+});
+
 test('consulta de tornillos se deriva sin invocar el modelo y borra contexto contaminado', async () => {
   const instance = service();
   const id = await instance.createdConversation();

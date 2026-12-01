@@ -233,7 +233,9 @@ class OpenAIService {
       }
 
       let context = conversationId ? this.getConversationContext(conversationId) : null;
-      const catalogGuard = new CatalogGuard();
+      const catalogGuard = new CatalogGuard({ customerMessages: [
+        ...(context?.messages || []).filter(message => message.role === 'user').map(message => message.content), msg_client,
+      ] });
       const pendingActions = [];
       catalogGuard.quoted = context?.verifiedQuote === true;
       // Impedir la generación y las acciones de cierre para productos no soportados.
@@ -245,10 +247,11 @@ class OpenAIService {
 
       const input = [];
 
-      if (context && context.messages.length > 0) {
+      if (context?.lastResponseId && context.messages.length > 0) {
         previousResponseId = context.lastResponseId;
       } else {
         input.push({ role: "system", content: systemPrompt });
+        input.push(...(context?.messages || []));
       }
 
       input.push({ role: "user", content: msg_client.trim() });
@@ -305,6 +308,8 @@ class OpenAIService {
             });
           }
 
+          if (catalogGuard.question) return this.requestProductChoice(conversationId, context, msg_client, catalogGuard.question);
+
           const followUpRequestParams = {
             model: model,
             input: toolOutputItems,
@@ -322,7 +327,9 @@ class OpenAIService {
           return await this.catalogHandoff(conversationId, lead_id);
         }
 
-        if (!catalogGuard.validateResponse(this.extractTextFromResponse(response))) {
+        const responseText = catalogGuard.finalText(this.extractTextFromResponse(response));
+        if (!catalogGuard.validateResponse(responseText)) {
+          if (catalogGuard.question) return this.requestProductChoice(conversationId, context, msg_client, catalogGuard.question);
           return await this.catalogHandoff(conversationId, lead_id);
         }
         // Los cierres comerciales solo se ejecutan después de validar el texto final.
@@ -333,22 +340,23 @@ class OpenAIService {
         // Actualizar contexto de la conversación
         if (conversationId) {
           this.updateConversationContext(conversationId, {
-            lastResponseId: response.id,
+            lastResponseId: catalogGuard.quoteText ? null : response.id,
             messages: [...(context?.messages || []),
               { role: 'user', content: msg_client },
-              { role: 'assistant', content: this.extractTextFromResponse(response) }
+              { role: 'assistant', content: responseText }
             ],
             verifiedQuote: catalogGuard.quoted
           });
         }
 
         // Extraer y retornar el texto de la respuesta final
-        return this.extractTextFromResponse(response);
+        return responseText;
       }
 
       // Si no hay tool calls, retornar el texto directamente
       if (currentResponse) {
         if (!catalogGuard.validateResponse(this.extractTextFromResponse(currentResponse))) {
+          if (catalogGuard.question) return this.requestProductChoice(conversationId, context, msg_client, catalogGuard.question);
           return await this.catalogHandoff(conversationId, lead_id);
         }
         // Actualizar contexto de la conversación
@@ -386,6 +394,14 @@ class OpenAIService {
   }
 
   // Ejecuta una tool call individual y retorna su output
+  requestProductChoice(conversationId, context, message, question) {
+    if (conversationId) this.updateConversationContext(conversationId, {
+      lastResponseId: null, verifiedQuote: false,
+      messages: [...(context?.messages || []), { role: 'user', content: message }, { role: 'assistant', content: question }],
+    });
+    return question;
+  }
+
   async catalogHandoff(conversationId, lead_id) {
     // No conservar el response_id de una respuesta bloqueada: podría contaminar
     // las próximas respuestas aunque el cliente solo diga "ok".
